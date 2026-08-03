@@ -1,0 +1,152 @@
+# Deploy do DQX Studio via GitHub Actions (runner Linux — sem Windows, sem make local).
+#
+# O runner instala a toolchain (node/yarn, bun, uv, Databricks CLI), faz o build
+# do app e roda `bundle deploy` + `bundle run` autenticado no workspace via
+# SERVICE PRINCIPAL (OAuth M2M). Reproduz os targets do Makefile:
+#   make app-install -> yarn install
+#   make app-build   -> scripts/build_app.py (openapi -> orval -> vite -> wheel)
+#   make app-deploy  -> databricks bundle deploy + databricks bundle run
+#
+# ─────────────────────────────────────────────────────────────────────────────
+# ANTES DE RODAR: o app/databricks.yml precisa estar AJUSTADO (ver PASSO 0 do
+# GUIA_DEPLOY_GITHUB_ACTIONS.md). Em ambientes SEM permissao de criar compute, o
+# bundle NAO pode criar SQL warehouse nem Lakebase — o databricks.yml deve:
+#   (A) reutilizar um SQL warehouse existente (id hardcoded no binding do app e no
+#       dashboard; bloco `resources.sql_warehouses` removido), e
+#   (B) desligar o Lakebase (`lakebase_endpoint: "-"`; blocos
+#       `postgres_projects`/`postgres_roles` removidos).
+# O pipeline deploya EXATAMENTE o que estiver commitado — se o YAML nao estiver
+# ajustado, o deploy vai falhar ao tentar criar warehouse/Lakebase.
+# ─────────────────────────────────────────────────────────────────────────────
+# CONFIGURAR UMA VEZ (GitHub → Settings → Secrets and variables → Actions):
+#
+#   Secrets:
+#     DATABRICKS_HOST          https://<seu-workspace>.cloud.databricks.com
+#     DATABRICKS_CLIENT_ID     <application id do service principal de deploy>
+#     DATABRICKS_CLIENT_SECRET <OAuth secret do service principal>
+#
+#   Variables (não-secretas):
+#     DQX_CATALOG              catálogo onde o DQX Studio vai persistir (ex.: main)
+#     DQX_TASKRUNNER_SP        application id do SP que roda o job task-runner
+#
+# O service principal de DEPLOY precisa (no workspace, ver app/DEPLOYMENT.md):
+#   - USE CATALOG no catálogo alvo (o bundle não gerencia catálogo pré-existente)
+#   - role servicePrincipal.user ("Use") sobre o SP do task-runner
+#   - CAN_MANAGE nos recursos que o bundle cria (ou ser workspace admin)
+#   Com o PASSO 0 (BYOW + Lakebase off), o SP NAO precisa de permissao de criar
+#   compute (nem "Allow cluster create" nem "Databricks SQL access").
+#   Grant manual pos-deploy: CAN_USE no warehouse existente para o SP do app.
+#
+# Autenticação em CI: NÃO se usa `-p <profile>` (não há ~/.databrickscfg no
+# runner). A CLI/DABs autentica pelas variáveis DATABRICKS_HOST/CLIENT_ID/
+# CLIENT_SECRET. O target é gerado em runtime SEM `workspace.profile`.
+#
+# Rede: `runs-on: ubuntu-latest` (runner hosted) só alcança o workspace se ele
+# for acessível pela internet. Se o workspace estiver atrás de Private Link / IP
+# access list, troque para um self-hosted runner na rede:
+#     runs-on: [self-hosted, linux]
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: Deploy DQX Studio
+
+on:
+  workflow_dispatch:            # deploy manual pelo botão "Run workflow"
+    inputs:
+      target:
+        description: "Target do bundle (ex.: dev)"
+        required: true
+        default: "dev"
+  # push:                       # (opcional) deploy automático ao mergear na main
+  #   branches: [ main ]
+  #   paths: [ "app/**" ]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest      # troque para [self-hosted, linux] se o workspace
+                                # estiver atrás de Private Link / IP allowlist
+    env:
+      # OAuth M2M: a Databricks CLI lê estas variáveis automaticamente.
+      DATABRICKS_HOST:          ${{ secrets.DATABRICKS_HOST }}
+      DATABRICKS_CLIENT_ID:     ${{ secrets.DATABRICKS_CLIENT_ID }}
+      DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+      BUNDLE_TARGET:            ${{ github.event.inputs.target || 'dev' }}
+      APP_NAME:                 dqx-studio
+      # Config não-secreta (GitHub → Settings → Variables):
+      DQX_CATALOG:              ${{ vars.DQX_CATALOG }}
+      DQX_TASKRUNNER_SP:        ${{ vars.DQX_TASKRUNNER_SP }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── Toolchain ────────────────────────────────────────────────────────
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"    # Node 18+ exigido pelo DQX
+
+      - name: Enable Yarn (classic v1)
+        run: npm install -g yarn
+
+      - name: Setup bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Setup Databricks CLI
+        uses: databricks/setup-cli@main   # instala a CLI mais recente (>=1.9)
+
+      - name: Confirmar versões
+        run: |
+          node --version
+          yarn --version
+          bun --version
+          uv --version
+          databricks --version
+
+      - name: Confirmar autenticação (service principal)
+        run: databricks current-user me   # falha cedo se SP/segredos estiverem errados
+
+      # ── Gerar app/target.dev.yml (git-ignored: não vem do repo) ──────────
+      # Em CI NÃO há profile/.databrickscfg — o host vem de DATABRICKS_HOST.
+      # Por isso o target NÃO leva `workspace.profile` (senão a CLI procura um
+      # profile inexistente e falha). Catálogo e SP do task-runner vêm das
+      # Variables do GitHub.
+      - name: Gerar app/target.dev.yml (sem profile)
+        run: |
+          cat > app/target.dev.yml <<EOF
+          targets:
+            dev:
+              default: true
+              variables:
+                catalog_name: ${DQX_CATALOG}
+                dqx_service_principal_application_id: ${DQX_TASKRUNNER_SP}
+              presets:
+                trigger_pause_status: PAUSED
+          EOF
+          echo "target.dev.yml gerado:"
+          cat app/target.dev.yml
+
+      # ── Build (= make app-install + make app-build) ──────────────────────
+      - name: Install front-end deps (= make app-install)
+        run: yarn --cwd app install --frozen-lockfile
+
+      - name: Build app — openapi → orval → vite → wheel (= make app-build)
+        working-directory: app
+        run: uv run --exact --all-extras python scripts/build_app.py
+
+      # ── Deploy (= make app-deploy) ───────────────────────────────────────
+      - name: Bundle deploy
+        working-directory: app
+        run: databricks bundle deploy -t "$BUNDLE_TARGET"
+
+      - name: Bundle run (sobe o app)
+        working-directory: app
+        run: databricks bundle run "$APP_NAME" -t "$BUNDLE_TARGET"
+
+      - name: URL do app
+        working-directory: app
+        run: databricks apps get "$APP_NAME" | grep -i url || true
