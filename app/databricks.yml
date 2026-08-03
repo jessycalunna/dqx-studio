@@ -10,7 +10,7 @@ include:
 variables:
   catalog_name:
     description: "Catalog for DQX Studio storage"
-    default: "dqx"
+    default: "jessyca_demos"
   schema_name:
     description: "Main schema for DQX Studio storage"
     default: "dqx_studio"
@@ -34,7 +34,7 @@ variables:
     default: "wheels"
   dqx_service_principal_application_id:
     description: "Application ID of the service principal that runs the task-runner job"
-    default: "00000000-0000-0000-0000-000000000000"
+    default: "79fb74f9-67aa-4eb6-b38b-4f8e5555dcb0"
   # Lakebase backend holds OLTP state (rules, settings, RBAC, comments, schedules,
   # scheduler bookkeeping). Append-mostly observability tables (validation runs,
   # profiling, metrics, quarantine) stay in Delta. Lakebase is provisioned natively
@@ -60,7 +60,7 @@ variables:
       (``postgres.get_endpoint``) and OAuth credential issuance
       (``postgres.generate_database_credential``). Set to a sentinel (``-``) and
       drop the postgres_projects/postgres_roles blocks to run OLTP on Delta instead.
-    default: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}/endpoints/primary"
+    default: "-"
   lakebase_database_name:
     description: "Postgres database the app connects to inside the Lakebase project."
     default: "databricks_postgres"
@@ -155,7 +155,7 @@ resources:
         - name: "dqx-sql-warehouse"
           description: "SQL Warehouse for DQX Studio queries"
           sql_warehouse:
-            id: ${resources.sql_warehouses.dqx_sql_warehouse.id}
+            id: "7545f15a994e755f"
             permission: "CAN_USE"
         - name: "dqx-task-runner-job"
           description: "Job for async profiler and dry-run tasks"
@@ -262,18 +262,18 @@ resources:
   # backend/pg_executor.py). To run without Lakebase, remove this block and the
   # postgres_roles block below, then set ``lakebase_endpoint: "-"`` (OLTP falls
   # back to Delta via the MigrationRunner path).
-  postgres_projects:
-    dqx_studio:
-      project_id: ${var.lakebase_project_id}
-      display_name: "dqx-studio"
-      pg_version: 16
-      default_branch: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}"
-      default_endpoint_settings:
-        autoscaling_limit_min_cu: ${var.lakebase_min_cu}
-        autoscaling_limit_max_cu: ${var.lakebase_max_cu}
-        suspend_timeout_duration: ${var.lakebase_suspend_timeout}
-      lifecycle:
-        prevent_destroy: true
+#  postgres_projects:
+#    dqx_studio:
+#      project_id: ${var.lakebase_project_id}
+#      display_name: "dqx-studio"
+#      pg_version: 16
+#      default_branch: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}"
+#      default_endpoint_settings:
+#        autoscaling_limit_min_cu: ${var.lakebase_min_cu}
+#        autoscaling_limit_max_cu: ${var.lakebase_max_cu}
+#        suspend_timeout_duration: ${var.lakebase_suspend_timeout}
+#      lifecycle:
+#        prevent_destroy: true
 
   # Postgres role for the app's service principal, created natively by DABs
   # (CLI >= 1.4.0). ``postgres_role`` is the app SP's client id (UUID) — the app
@@ -284,25 +284,25 @@ resources:
   # connect — the only way to grant object privileges inside Postgres from a
   # bundle. The SP id is interpolated from the app resource, which makes DABs
   # create the app first.
-  postgres_roles:
-    app_sp:
-      parent: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}"
-      role_id: "sp-${resources.apps.dqx-studio.service_principal_client_id}"
-      postgres_role: ${resources.apps.dqx-studio.service_principal_client_id}
-      identity_type: SERVICE_PRINCIPAL
-      auth_method: LAKEBASE_OAUTH_V1
-      attributes:
-        createdb: true
-        createrole: true
-        bypassrls: true
-      membership_roles:
-        - DATABRICKS_SUPERUSER
+#  postgres_roles:
+#    app_sp:
+#      parent: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}"
+#      role_id: "sp-${resources.apps.dqx-studio.service_principal_client_id}"
+#      postgres_role: ${resources.apps.dqx-studio.service_principal_client_id}
+#      identity_type: SERVICE_PRINCIPAL
+#      auth_method: LAKEBASE_OAUTH_V1
+#      attributes:
+#        createdb: true
+#        createrole: true
+#        bypassrls: true
+#      membership_roles:
+#        - DATABRICKS_SUPERUSER
 
   dashboards:
     dqx_quality_overview:
       display_name: "[${bundle.target}] DQX Quality Overview"
       file_path: ./dashboards/dqx_quality_overview.lvdash.json
-      warehouse_id: ${resources.sql_warehouses.dqx_sql_warehouse.id}
+      warehouse_id: "7545f15a994e755f"
       dataset_catalog: ${var.catalog_name}
       dataset_schema: ${var.schema_name}
       embed_credentials: true
